@@ -261,6 +261,26 @@ def test_search_stats_every_session_on_each_query(client, mx, monkeypatch):
     assert len(calls) == 1
 
 
+def test_refresh_does_not_check_the_directory_for_each_unchanged_session(mx, monkeypatch):
+    ids = {_session("", f"Session {i}", [("user", "needle")]) for i in range(12)}
+    search.refresh()
+    folder = store.sessions_dir()
+    stat = os.stat
+    checks = 0
+
+    def counted(path, *args, **kwargs):
+        nonlocal checks
+        if path == folder or path == str(folder):
+            checks += 1
+        return stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "stat", counted)
+        search.refresh(full=False)
+    assert {r["id"] for r in search.search("needle")["results"]} == ids
+    assert checks <= 3  # list_ids checks the directory twice, then at most once for the scan
+
+
 def test_unchanged_sessions_are_not_read_again(client, mx, monkeypatch):
     sids = [_session("", f"Session {i}", [("user", f"message {i}")]) for i in range(5)]
     search.refresh()
@@ -617,6 +637,19 @@ def test_a_session_event_with_a_non_text_value_does_not_stop_the_index(client, m
     good = _session("", "Saine", [("assistant", "fine zqxkoalaword")])
     search.refresh()
     assert [x["id"] for x in search.search("zqxkoalaword")["results"]] == [good]
+
+
+def test_skipped_sessions_are_rechecked_when_a_log_appears_and_forgotten_on_deletion(mx):
+    waiting, gone = [_session("", title, []) for title in ("Waiting", "Gone")]
+    for sid in (waiting, gone):
+        store.log_path(sid).unlink()
+    search.refresh()
+    assert all(f"s:{sid}" in search._seen for sid in (waiting, gone))
+    store.remove(gone)
+    store.log_path(waiting).write_text(json.dumps({"type": "mx_user", "text": "firstmessage"}) + "\n")
+    search.refresh(full=False)
+    assert f"s:{gone}" not in search._seen
+    assert [r["id"] for r in search.search("firstmessage")["results"]] == [waiting]
 
 
 def test_a_session_without_a_log_is_not_read_again_while_nothing_changes(client, mx, monkeypatch):

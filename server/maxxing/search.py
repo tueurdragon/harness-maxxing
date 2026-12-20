@@ -182,7 +182,7 @@ def _drop(con: sqlite3.Connection, key: str) -> None:
 
 
 # ---- sessions --------------------------------------------------------------------------------
-def _log_ident(p: Path) -> str:
+def _log_ident(p: str) -> str:
     """Inode + first bytes: changes when compact-logs rewrites the file."""
     try:
         with open(p, "rb") as f:
@@ -204,9 +204,9 @@ def _clean(v) -> str:
     return str(v).encode("utf-8", "replace").decode("utf-8")
 
 
-def _stat_key(p: Path) -> tuple | None:
+def _stat_key(p: str | Path) -> tuple | None:
     try:
-        st = p.stat()
+        st = os.stat(p)
     except OSError:
         return None
     return st.st_ino, st.st_mtime_ns, st.st_size
@@ -215,15 +215,18 @@ def _stat_key(p: Path) -> tuple | None:
 def _index_sessions(con: sqlite3.Connection) -> None:
     from .sessions import normalize, store
     known = {k for (k,) in con.execute("SELECT key FROM src WHERE key LIKE 's:%'")}
-    alive = set()
-    ids = list(store.list_ids())
-    for k in [k for k, v in _seen.items() if k.startswith("s:") and v[:1] == ("skip",) and k[2:] not in ids]:
+    ids = store.list_ids()
+    alive = {f"s:{sid}" for sid in ids}
+    for k in [k for k, v in _seen.items() if k.startswith("s:") and v[:1] == ("skip",) and k not in alive]:
         del _seen[k]                                         # a session that was deleted meanwhile
+    # list_ids already validated the ids. Check both files without rebuilding two Paths
+    # and checking the same directory twice for every unchanged session.
+    folder = os.path.join(store.sessions_dir(), "")
     for sid in ids:
         key = f"s:{sid}"
-        alive.add(key)
-        p = store.log_path(sid)
-        stamp = (_stat_key(store.meta_path(sid)), _stat_key(p))
+        stem = folder + sid
+        p = stem + ".log"
+        stamp = (_stat_key(stem + ".json"), _stat_key(p))
         if key in known and _seen.get(key) == stamp and None not in stamp:
             continue                                         # neither the meta nor the log changed
         if _seen.get(key) == ("skip", stamp):                # no log / unreadable meta, and still the same files
@@ -352,7 +355,7 @@ def _index_groups(con: sqlite3.Connection) -> None:
         _seen.pop(key, None)
 
 
-def _skip_line(p: Path, pos: int) -> int:
+def _skip_line(p: str, pos: int) -> int:
     """Offset just past the next newline at or after `pos` (end of file if none)."""
     with open(p, "rb") as f:
         f.seek(pos)
