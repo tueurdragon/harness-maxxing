@@ -7,6 +7,7 @@ shown in the product. Newest first, same version headings as `CHANGELOG.md`.
 
 ## Unreleased
 
+- Code: `/api/sessions/{id}/copy/prepare-log` reads at most 80,000 bytes off the event loop and still returns the last 20,000 characters. `test_worktrees.py` checks the read limit, thread and text.
 - Tests: `systemctl()` checks the existing `SYSTEMD_DIR` so `test_install_user.py` can simulate both states under any uid. `test_engine_maxxing_code.py` reads only new fake CLI calls, checks mode selection separately and checks that missing bwrap or socat stops the turn before the first prompt.
 
 - Crons: `_clean` validates `budget_usd` before rounding to four decimals. POST and PATCH return `400 invalid_budget` for nonzero amounts outside 0.001 to 10000, even if they round to zero or either boundary. Test: `test_crons.py::test_api_checks_the_job_budget_before_rounding`.

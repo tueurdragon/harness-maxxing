@@ -236,6 +236,38 @@ def test_preparation_and_env_files(client, code):
     assert "$ echo ready" in log and "[exit 0]" in log
 
 
+def test_prepare_log_reads_only_the_tail_off_the_event_loop(client, code, monkeypatch):
+    from threading import get_ident
+
+    s = _new(client, *code, message="hi NOTOOL")
+    wait_idle(client, s["id"])
+    url = f"/api/sessions/{s['id']}/copy/prepare-log"
+    assert client.get(url).json() == {"log": ""}
+    path = worktrees.prepare_log(s["id"])
+    path.write_bytes(b"x" * 200_000 + ("\U0001f600" * 20_000).encode() + b"\r\nend\r\xff")
+    expected = path.read_text(errors="replace")[-20_000:]
+    loop_thread = client.portal.call(get_ident)
+    reads = []
+
+    class Log(type(path)):
+        def open(self, *args, **kwargs):
+            f = super().open(*args, **kwargs)
+            read = f.read
+
+            def measured(*args, **kwargs):
+                data = read(*args, **kwargs)
+                reads.append((get_ident(), len(data)))
+                return data
+
+            f.read = measured
+            return f
+
+    monkeypatch.setattr(worktrees, "prepare_log", lambda sid: Log(path))
+    assert client.get(url).json() == {"log": expected}
+    assert 0 < sum(size for _, size in reads) <= 4 * 20_000
+    assert all(thread != loop_thread for thread, _ in reads)
+
+
 def test_the_git_page_lists_the_copies(client, code):
     topic, clone = code
     s = _new(client, topic, clone, message="hi NOTOOL")

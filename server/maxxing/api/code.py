@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import logging
 import os
@@ -578,13 +579,24 @@ async def copies():
 @router.get("/api/sessions/{sid}/copy/prepare-log")
 async def copy_prepare_log(sid: str):
     from .. import worktrees
-    _meta(sid)
-    p = worktrees.prepare_log(sid)
-    try:
-        text = p.read_text(errors="replace")[-20_000:]
-    except OSError:
-        text = ""
-    return {"log": text}
+
+    def run():
+        _meta(sid)
+        path = worktrees.prepare_log(sid)
+        limit = 20_000
+        # A UTF-8 character takes at most four bytes. Bound the read even if the command keeps writing.
+        try:
+            with path.open("rb") as f:
+                end = f.seek(0, os.SEEK_END)
+                size = min(end, 4 * limit)
+                f.seek(end - size)
+                data = f.read(size)
+        except OSError:
+            return {"log": ""}
+        # Keep read_text's decoding and universal newlines before counting characters.
+        with io.TextIOWrapper(io.BytesIO(data), errors="replace") as text:
+            return {"log": text.read()[-limit:]}
+    return await _call(run)
 
 
 # ---- a session on a pull request: work on it, or have Claude review it -----------------------------------------
