@@ -270,17 +270,16 @@ def configure(repo: str, tok: str, create: bool = False) -> dict:
     except BackupError as e:
         return {"ok": False, "private": None, "error": str(e)}
     try:
-        with _flock():                                         # never pull the working copy from under a run
+        with _flock(), _schedule_lock:                         # keep the new schedule with its repository
             old = _settings().get("repo")
             config.set_secret("github_token", tok)
             config.update_config(backup={"repo": repo})
             _update_state(private=True, checked_at=time.time())
             if old and old != repo:
                 shutil.rmtree(_wc(), ignore_errors=True)       # new repo -> fresh working copy
+            sched = ensure_schedule(resume=True)
     except BackupError as e:
         return {"ok": False, "private": True, "error": str(e)}
-    with _schedule_lock:
-        sched = ensure_schedule(resume=True)
     bus.invalidate("backup", "crons")
     out: dict[str, Any] = {"ok": True, "private": True, "created": created}
     if sched.get("error"):
@@ -288,16 +287,19 @@ def configure(repo: str, tok: str, create: bool = False) -> dict:
     return out
 
 
-def forget() -> None:
-    """DELETE /api/backup: forget repo + token, remove the scheduled job and the working copy.
-    BackupError("busy") while a backup or restore runs."""
-    with _flock():
-        remove_schedule()
+def forget() -> bool:
+    """Disconnect and retire the job. True if a cleanup step still needs a retry."""
+    with _flock(), _schedule_lock:
+        connected = bool(_settings().get("repo"))
         config.set_secret("github_token", None)
         config.update_config(backup={"repo": ""})
         shutil.rmtree(_wc(), ignore_errors=True)
-        _update_state(private=None, checked_at=None, cron_id=None)
-    bus.invalidate("backup", "crons")
+        try:
+            pending = remove_schedule(connected=connected)
+            _update_state(private=None, checked_at=None, cron_id=None)
+            return pending
+        finally:
+            bus.invalidate("backup", "crons")
 
 
 # =============================================================================================
@@ -333,21 +335,44 @@ def ensure_schedule(*, schedule: str | None = None, resume: bool = False) -> dic
         return {"error": f"Could not schedule the backup: {e}"}
 
 
-def _find_job(crons) -> dict | None:
+def _find_job(crons, jobs=None) -> dict | None:
     cid = load_state().get("cron_id")
-    jobs = crons.list_jobs()
+    if jobs is None:
+        jobs = crons.list_jobs()
     return (next((j for j in jobs if j.get("id") == cid), None)
-            or next((j for j in jobs if j.get("name") == CRON_NAME and "backup run" in j.get("command", "")), None))
+            or next((j for j in jobs if j.get("name") == CRON_NAME and _is_own_job(j.get("command", ""))), None))
 
 
-def remove_schedule() -> None:
+def remove_schedule(*, connected: bool) -> bool:
     from . import crons
     try:
-        job = _find_job(crons)
-        if job:
-            crons.delete_job(job["id"])
-    except Exception as e:
-        log.warning("could not remove the backup job: %s", e)
+        with crons._lock:
+            jobs = crons._load_for_write()                 # an unreadable job store is not an empty one
+            # A repeated DELETE must not claim another job by name after the original is gone.
+            if connected:
+                job = _find_job(crons, jobs)
+            else:
+                cid = load_state().get("cron_id")
+                job = next((j for j in jobs if j["id"] == cid), None)
+            if job:
+                if not _is_own_job(job.get("command", "")):
+                    raise crons.CronError("Backup job command changed", "changed_job")
+                # Keep the exact fallback match for a retry if saving jobs.json fails.
+                if load_state().get("cron_id") != job["id"]:
+                    _update_state(cron_id=job["id"])
+                # An archived backup can be restored alongside its replacement. Don't remove
+                # user-created copies just because they have the same name and command.
+                copies = {j["id"] for j in jobs if j["id"] != job["id"] and j.get("name") == CRON_NAME
+                          and j.get("kind", "shell") == "shell" and _is_own_job(j.get("command", ""))}
+                if copies:
+                    copies.intersection_update(d["job"]["id"] for d in crons.deleted_jobs()
+                                               if d.get("reason") == "backup disconnected")
+                crons.retire_jobs(copies | {job["id"]})
+            return crons.cleanup_retired_jobs()
+    except (crons.CronError, OSError) as e:
+        log.warning("could not retire the backup job: %s", type(e).__name__)
+        raise BackupError("Backup disconnected. Check Crons: the backup job could not be removed.",
+                          "schedule_failed") from None
 
 
 MAX_INCLUDE = 100            # patterns

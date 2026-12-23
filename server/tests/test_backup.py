@@ -500,6 +500,135 @@ def test_restore_empty_repo(gh, ws):
 # API + CLI
 # =============================================================================================
 @pytest.mark.parametrize("error", [crons.CronError("refused", "crontab_error"), OSError("write failed")])
+async def test_forget_retires_the_job_before_cron_accepts_the_change(gh, ws, monkeypatch, error):
+    gh.add_repo(REPO)
+    assert backup.configure(REPO, GH_TOKEN)["ok"]
+    cid = backup._find_job(crons)["id"]
+    installed = crons.read_crontab()
+    assert cid in installed
+
+    def refuse(text):
+        raise error
+
+    app = bare_app(backup_api.router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        with monkeypatch.context() as m:
+            m.setattr(crons, "write_crontab", refuse)
+            r = await c.delete("/api/backup")
+            assert r.status_code == 202 and r.json()["cleanup_pending"]
+            assert not (await c.get("/api/backup")).json()["configured"]
+            assert not config.get_secret("github_token")
+            assert crons.get_job(cid) is None
+            assert crons.run_job(cid, "schedule") is None
+            assert crons.tick() == []
+            assert crons.read_crontab() == installed
+        crons.tick()                                  # the only job is gone, no second DELETE needed
+        assert cid not in crons.read_crontab()
+        assert (await c.delete("/api/backup")).status_code == 200
+
+
+def test_forget_cleanup_keeps_a_reconnected_backup(gh, ws, monkeypatch):
+    gh.add_repo(REPO)
+    assert backup.configure(REPO, GH_TOKEN)["ok"]
+    old = backup._find_job(crons)["id"]
+
+    def refuse(text):
+        raise OSError("write failed")
+
+    with monkeypatch.context() as m:
+        m.setattr(crons, "write_crontab", refuse)
+        backup.forget()
+    assert backup.configure(REPO, GH_TOKEN)["ok"]
+    new = backup._find_job(crons)["id"]
+    crons.tick()
+    assert new != old and crons.get_job(new)["enabled"]
+    assert new in crons.read_crontab() and old not in crons.read_crontab()
+
+
+def test_forget_retires_restored_copies_but_not_other_jobs(gh, ws, monkeypatch):
+    gh.add_repo(REPO)
+    assert backup.configure(REPO, GH_TOKEN)["ok"]
+    old = backup._find_job(crons)["id"]
+
+    def refuse(text):
+        raise OSError("write failed")
+
+    with monkeypatch.context() as m:
+        m.setattr(crons, "write_crontab", refuse)
+        assert backup.forget()
+    assert backup.configure(REPO, GH_TOKEN)["ok"]
+    new = backup._find_job(crons)["id"]
+    crons.restore_job(old)
+    other = crons.create_job({"name": backup.CRON_NAME, "command": crons.get_job(new)["command"],
+                              "schedule": "@daily", "catch_up": False})
+    crons.tick()
+    assert old != new and all(cid in crons.read_crontab() for cid in (old, new))
+    assert not backup.forget()
+    assert all(crons.get_job(cid) is None and cid not in crons.read_crontab() for cid in (old, new))
+    assert not backup.forget()                         # an HTTP retry must not pick up a user-created copy
+    assert other["id"] in crons.read_crontab()
+
+
+async def test_forget_reports_an_unreadable_job_store(gh, ws, caplog):
+    gh.add_repo(REPO)
+    assert backup.configure(REPO, GH_TOKEN)["ok"]
+    crons.jobs_path().write_text("{")
+    app = bare_app(backup_api.router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.delete("/api/backup")
+        assert r.status_code == 503 and r.json()["error"] == "schedule_failed"
+        assert not config.get_secret("github_token")
+        assert crons.jobs_path().read_text() == "{"
+        assert str(crons.jobs_path()) not in caplog.text
+
+
+def test_forget_cleanup_only_drops_its_own_line(gh, ws):
+    gh.add_repo(REPO)
+    assert backup.configure(REPO, GH_TOKEN)["ok"]
+    cid = backup._find_job(crons)["id"]
+    other = crons.create_job({"name": "Keep", "schedule": "@daily", "command": "true", "catch_up": False})
+    outside = f"0 8 * * * echo cron run {cid} test"
+    foreign = f"0 9 * * * MAXXING_STATE=other maxxing cron run {cid} >/dev/null 2>&1"
+    custom = f"0 8 * * * {crons._env_prefix()}echo cron run {cid} >/dev/null 2>&1"
+    text = crons.read_crontab().replace(crons.BLOCK_END, f"{foreign}\n{custom}\n{crons.BLOCK_END}")
+    crons.write_crontab(outside + "\n" + text)
+    tab = crons._crontab_file()
+    blocked = tab.with_suffix(tab.suffix + ".tmp")
+    blocked.mkdir()
+    assert backup.forget()
+    blocked.rmdir()
+    crons.tick()
+    lines = crons.read_crontab().splitlines()
+    assert [line for line in lines if cid in line] == [outside, foreign, custom]
+    assert any(other["id"] in line for line in lines)
+
+
+@pytest.mark.parametrize("cached", ["current", None, "stale"])
+def test_forget_failed_local_save_does_not_remove_a_live_line(gh, ws, monkeypatch, cached):
+    gh.add_repo(REPO)
+    assert backup.configure(REPO, GH_TOKEN)["ok"]
+    cid = backup._find_job(crons)["id"]
+    if cached != "current":
+        backup._update_state(cron_id=cached)
+    before = crons.read_crontab()
+
+    def fail(*args):
+        raise OSError("jobs write failed")
+
+    with monkeypatch.context() as m:
+        m.setattr(crons, "_save_raw", fail)
+        with pytest.raises(backup.BackupError) as err:
+            backup.forget()
+        assert err.value.code == "schedule_failed"
+    assert not config.get_secret("github_token")
+    assert crons.get_job(cid) is not None
+    crons.tick()
+    assert crons.read_crontab() == before
+    assert not backup.forget()
+    assert cid not in crons.read_crontab()
+
+
+@pytest.mark.parametrize("error", [crons.CronError("refused", "crontab_error"), OSError("write failed")])
 async def test_backup_settings_reject_a_failed_schedule_change(gh, ws, monkeypatch, error):
     gh.add_repo(REPO)
     assert backup.configure(REPO, GH_TOKEN)["ok"]

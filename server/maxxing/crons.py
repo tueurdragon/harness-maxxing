@@ -962,6 +962,52 @@ def delete_job(cid: str) -> bool:
     return True
 
 
+def retire_jobs(ids: set[str]) -> None:
+    """A disconnected backup must stop even if crontab refuses a write. Unlike delete_job,
+    commit locally first: `cron run ID` cannot start a job missing from jobs.json."""
+    with _lock:
+        jobs = _load_for_write()
+        if not all(SAFE_ID.fullmatch(cid) for cid in ids):
+            raise CronError("Invalid job id", "invalid_id")
+        # Record the work before saving. A failed save or a restore leaves a live id, skipped below.
+        folder = config.state_dir("crons", "retired")
+        for cid in ids:
+            (folder / cid).touch()
+        _save_raw([j for j in jobs if j["id"] not in ids], "backup disconnected")
+        for cid in ids:
+            _forget_job(cid)
+
+
+def cleanup_retired_jobs() -> bool:
+    """Try outstanding removals under _lock. Never install unrelated edits from jobs.json."""
+    with _lock:
+        try:
+            folder = _dir() / "retired"
+            if not folder.exists():
+                return False
+            markers = [p for p in folder.iterdir() if SAFE_ID.fullmatch(p.name)]
+            if not markers:
+                return False
+            gone = {p.name for p in markers}
+            gone.difference_update(j["id"] for j in _load_for_write())
+            if gone:
+                current = _read_crontab_strict()
+                outside, inside = split_crontab(current)
+                keep = []
+                for line in inside:
+                    match = re.search(r" cron run ([A-Za-z0-9_-]+) (?:--if-due )?>/dev/null 2>&1$", line)
+                    if not (match and match[1] in gone and f" {DETACH_ENV}=1 " in line and _ours(line)):
+                        keep.append(line)
+                if keep != inside:
+                    _write_block(current, outside, keep)
+            for p in markers:
+                p.unlink(missing_ok=True)
+        except (CronError, OSError, subprocess.TimeoutExpired) as e:
+            log.warning("crontab cleanup pending: %s", type(e).__name__)
+            return True
+        return False
+
+
 def _forget_job(cid: str) -> None:
     """A removed job leaves no waiting retry and no remembered Claude session."""
     _drop_retry(cid)
@@ -1394,18 +1440,22 @@ def sync_crontab(jobs: list[dict] | None = None) -> str:
             _remember(jobs, "vanished (jobs.json edited outside Harness Maxxing)")
         current = _read_crontab_strict()
         outside, inside = split_crontab(current)
-        while outside and not outside[-1].strip():
-            outside.pop()
         lines = [ln for ln in inside if not _ours(ln)] + managed_lines(jobs)
-        new = list(outside)
-        if lines:
-            if new:
-                new.append("")
-            new += [BLOCK_BEGIN, *lines, BLOCK_END]
-        text = "\n".join(new) + "\n" if new else ""
-        if text != current:
-            write_crontab(text)
-        return text
+        return _write_block(current, outside, lines)
+
+
+def _write_block(current: str, outside: list[str], lines: list[str]) -> str:
+    while outside and not outside[-1].strip():
+        outside.pop()
+    new = list(outside)
+    if lines:
+        if new:
+            new.append("")
+        new += [BLOCK_BEGIN, *lines, BLOCK_END]
+    text = "\n".join(new) + "\n" if new else ""
+    if text != current:
+        write_crontab(text)
+    return text
 
 
 _ENV_LINE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*=")
@@ -2022,6 +2072,7 @@ def tick(now: float | None = None) -> list[tuple[str, str]]:
         jobs = _read_raw()
         if jobs is not None:                           # a hand edit of jobs.json: archived and reported now
             _remember(jobs, "vanished (jobs.json edited outside Harness Maxxing)")
+            cleanup_retired_jobs()
     if not jobs:
         return []
     zone, started = fire_zone(), []

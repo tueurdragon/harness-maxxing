@@ -16,6 +16,7 @@ Fixed:
 - **MCP servers no longer disconnect with an engine other than Claude Code.** When a sign-in expires (after an hour or two with some services), Harness now renews it before the turn instead of asking you to reconnect.
 - **Agents on a phone: the list keeps the filter you picked** (*Active*, *To read*...) when you open an agent and come back to it.
 - **Notifications on a phone: the button to their settings is there**, next to *Mark all as read*. Both are plain icons, as in the Notifications panel of Home.
+- **Disconnecting a backup no longer depends on cron accepting the change.** Harness retries the system update automatically and tells you if it cannot remove the local job.
 - **A paused backup stays paused.** You can change the time or the file list without turning the job back on.
 - The sidebar quota rings now animate together when you switch sessions. The two time windows use distinct shades of your chosen accent.
 - **Telegram: a code block with a title or options after its language is shown as code.** The rest of the message was shown as code instead.

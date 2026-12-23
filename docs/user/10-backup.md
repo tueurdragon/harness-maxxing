@@ -11,6 +11,13 @@ If you pause **Memory backup** in Crons, saving a new time or changing the files
 leaves it paused. Turn the job back on in Crons when you want backups to resume. Connecting a
 repository also turns it back on.
 
+Disconnecting the repository clears the saved token. If Harness cannot remove the local job,
+check **Memory backup** in Crons and remove it once the job list is writable again.
+
+Once the local job is gone, its old crontab line cannot start a backup. If cron refuses the
+update, the server retries on each cron tick (every five minutes by default). If ticks are off,
+review your jobs before running `maxxing cron sync`: it updates all managed schedules.
+
 ```mermaid
 ---
 config:

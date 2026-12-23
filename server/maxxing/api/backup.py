@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
 from .. import backup
@@ -72,9 +72,13 @@ async def post_restore(body: RestoreIn | None = None):
 
 
 @router.delete("")
-async def forget():
+async def forget(response: Response):
     try:
-        await asyncio.to_thread(backup.forget)
+        pending = await asyncio.to_thread(backup.forget)
     except backup.BackupError as e:
-        raise HTTPException(409 if e.code == "busy" else 400, detail={"error": e.code, "message": str(e)}) from None
+        status = {"busy": 409, "schedule_failed": 503}.get(e.code, 400)
+        raise HTTPException(status, detail={"error": e.code, "message": str(e)}) from None
+    if pending:
+        response.status_code = 202
+        return {"ok": True, "cleanup_pending": True}
     return {"ok": True}
